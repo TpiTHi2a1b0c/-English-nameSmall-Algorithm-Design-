@@ -1,0 +1,188 @@
+# mode_632.py
+# 2/3/6 mode dispatcher: four ints -> mode, 2-bit tag, 6-slot mask, barrier, ack.
+# No third-party deps. Run: python3 mode_632.py
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, asdict
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+MODE_BITS = {2: "00", 3: "01", 6: "10"}
+BARRIER = "11"
+VALID = (2, 3, 6)
+LAYOUT = {2: (0, 3), 3: (0, 1, 2), 6: (0, 1, 2, 3, 4, 5)}
+
+@dataclass(frozen=True)
+class Meta:
+    len_tokens: int
+    queue_depth: int
+    sla_ms: int
+    fail_count: int
+
+@dataclass(frozen=True)
+class Contract:
+    mode: Optional[int]
+    bits: str
+    epoch: int
+    routes: int
+    slots: Tuple[int, ...]
+    mask: str
+    ack: str
+    side_sync: bool
+    state: str
+    notes: Tuple[str, ...] = ()
+
+    def as_dict(self):
+        d = asdict(self)
+        d["slots"] = list(self.slots)
+        d["notes"] = list(self.notes)
+        return d
+
+class SubDispatcher:
+    def __init__(self, side: str, own: Sequence[int]):
+        self.side, self.own = side, tuple(own)
+        self.digest: Optional[tuple] = None
+
+    def apply(self, frame: dict):
+        if frame["mode"] not in VALID or frame["bits"] != MODE_BITS[frame["mode"]]:
+            return None
+        if self.digest is not None and frame["epoch"] <= self.digest[0]:
+            return None
+        self.digest = (frame["epoch"], frame["mode"], frame["bits"],
+                       "".join(str(s) for s in frame["layout"]))
+        return tuple(s for s in frame["layout"] if s in self.own)
+
+class Dispatcher:
+    def __init__(self):
+        self.epoch = 0
+        self.subs = (SubDispatcher("left", (0, 1, 2)),
+                     SubDispatcher("right", (3, 4, 5)))
+        self.inflight = 0
+
+    @staticmethod
+    def policy(meta: Meta) -> int:
+        if meta.fail_count >= 3 or meta.sla_ms < 300:
+            return 2
+        if meta.len_tokens < 300 and meta.queue_depth < 4:
+            return 2
+        if meta.len_tokens < 1500 or meta.queue_depth < 8:
+            return 3
+        return 6
+
+    def dispatch(self, mode: int, faults: Sequence[str] = (),
+                 gate: Optional[str] = None) -> Contract:
+        if mode not in VALID:
+            return self.barrier("init")
+        if self.inflight > 0:
+            return self.barrier("fence")
+        if gate is not None and "1" not in gate:
+            return self.barrier("gate-empty")
+        self.epoch += 1
+        frame = {"mode": mode, "bits": MODE_BITS[mode], "epoch": self.epoch,
+                 "layout": LAYOUT[mode]}
+        maps = tuple(s.apply(frame) for s in self.subs)
+        sync = (all(m is not None for m in maps)
+                and self.subs[0].digest == self.subs[1].digest)
+        if not sync:
+            return self.barrier("desync")
+        slots = list(frame["layout"])
+        notes: List[str] = []
+        if gate is not None:
+            slots = [s for s in slots if gate[s] == "1"]
+            notes.append("gate:" + gate)
+        for f in faults:
+            if f.startswith("sub:"):
+                side = f.split(":")[1]
+                if side == "zero":
+                    slots = []
+                    notes.append("sub:zero")
+                    continue
+                dead = (0, 1, 2) if side == "left" else (3, 4, 5)
+                slots = [s for s in slots if s not in dead]
+                notes.append("sub:" + side)
+            elif f.startswith("path:"):
+                p = int(f.split(":")[1])
+                slots = [s for s in slots if s != p]
+                notes.append("path:" + str(p))
+        mask = "".join("1" if s in slots else "0" for s in range(6))
+        return Contract(mode, frame["bits"], self.epoch, len(slots),
+                        tuple(slots), mask, "000000", True,
+                        "ok" if slots else "degraded", tuple(notes))
+
+    def barrier(self, why: str) -> Contract:
+        return Contract(None, BARRIER, self.epoch, 0, (), "------",
+                        "------", True, "barrier", (why,))
+
+class ModeCompute:
+    def __init__(self):
+        self.A = Dispatcher()
+        self.consumers: Dict[str, Callable[[dict], None]] = {}
+        self.ack_log: Dict[str, str] = {}
+        self.errors: List[str] = []
+
+    def attach(self, name, fn):
+        self.consumers[name] = fn
+        return self
+
+    def detach(self, name):
+        self.consumers.pop(name, None)
+        return self
+
+    def commit(self, key, ack):
+        self.ack_log[key] = ack
+        self.A.inflight = 0
+        return ack
+
+    def step(self, meta: Meta, mode: Optional[int] = None,
+             gate: Optional[str] = None, faults: Sequence[str] = (),
+             key: str = "default") -> dict:
+        m = mode if mode is not None else self.A.policy(meta)
+        self.A.inflight = 0
+        c = self.A.dispatch(m, faults, gate)
+        env = c.as_dict()
+        env["key"] = key
+        env["ack"] = self.ack_log.get(key, env["ack"])
+        for name, fn in list(self.consumers.items()):
+            try:
+                fn(env)
+            except Exception:
+                self.errors.append(name)
+        return env
+
+    def snapshot(self):
+        return {"epoch": self.A.epoch,
+                "consumers": list(self.consumers),
+                "ack_log": len(self.ack_log), "errors": self.errors[:5]}
+
+def self_test():
+    meta = Meta(4000, 12, 5000, 0)
+    def run():
+        return [ModeCompute().step(meta, m) for m in (6, 3, 2, 6, 3, 6, 2, 6)]
+    a, b = run(), run()
+    A = Dispatcher()
+    bad, ok = A.dispatch(4), A.dispatch(6)
+    A.inflight = 1
+    fence = A.dispatch(3)
+    A.inflight = 0
+    down = Dispatcher().dispatch(6, faults=("path:5",))
+    zero = Dispatcher().dispatch(6, faults=("sub:zero",))
+    gate = Dispatcher().dispatch(6, gate="101010")
+    empty = Dispatcher().dispatch(6, gate="000000")
+    return {
+        "deterministic": a == b,
+        "six_routes": ok.mask == "111111" and ok.slots == (0, 1, 2, 3, 4, 5),
+        "side_sync": ok.side_sync,
+        "barrier_on_bad_mode": bad.state == "barrier" and bad.bits == "11",
+        "barrier_on_inflight": fence.state == "barrier",
+        "degrade_not_new_mode": down.mode == 6 and down.bits == "10" and down.routes == 5,
+        "sub_zero_not_new_mode": zero.mode == 6 and zero.routes == 0
+                                 and zero.state == "degraded",
+        "gate_filters_slots": gate.mode == 6 and gate.slots == (0, 2, 4),
+        "barrier_on_empty_gate": empty.state == "barrier",
+        "policy": [Dispatcher.policy(Meta(*x)) for x in
+                   [(200, 2, 200, 3), (600, 3, 1500, 0), (4000, 12, 5000, 0)]],
+        "no_content_fields": not ({"text", "glyph", "line", "tokens"} & set(ok.as_dict())),
+    }
+
+if __name__ == "__main__":
+    print(json.dumps(self_test(), ensure_ascii=False, indent=2))
